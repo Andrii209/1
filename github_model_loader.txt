@@ -1,0 +1,56 @@
+--@name GitHub Model Loader
+--@author xxofficial --    
+--@client
+
+
+local MODEL_URL   = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/lefttruka4obj.obj"
+local TEXTURE_URL = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/cr0110.png"
+
+local SCALE  = 0.5
+local OFFSET = Vector(0, 0, 20)
+local ANGLE  = Angle(0, 0, 0)
+
+
+local mat = material.create("VertexLitGeneric")
+mat:setTextureURL("$basetexture", TEXTURE_URL, function(_, _, w, h, layout)
+    if not w then print("    !") return end
+    layout(0, 0, 1024, 1024) 
+end)
+
+
+http.get(MODEL_URL, function(objdata)
+    local meshes
+
+    
+    local loadmesh = coroutine.wrap(function()
+        meshes = mesh.createFromObj(objdata, true, true)
+        return true
+    end)
+
+    hook.add("think", "loadingMesh", function()
+        while quotaAverage() < quotaMax() / 2 do
+            if loadmesh() then
+                hook.remove("think", "loadingMesh")
+
+                
+                for name, m in pairs(meshes) do
+                    local holo = hologram.create(
+                        chip():localToWorld(OFFSET),
+                        chip():localToWorldAngles(ANGLE),
+                        "models/Combine_Helicopter/helicopter_bomb01.mdl",
+                        Vector(SCALE)
+                    )
+                    holo:setParent(chip())
+                    holo:setMesh(m)
+                    holo:setMeshMaterial(mat)
+                    holo:setRenderBounds(Vector(-200), Vector(200))
+                end
+
+                print(" !")
+                return
+            end
+        end
+    end)
+end, function(err)
+    print("   : " .. tostring(err))
+end)
