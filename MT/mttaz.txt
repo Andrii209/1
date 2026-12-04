@@ -1,0 +1,459 @@
+--@name GitHub Model Loader - MT mttaz
+--@author xxofficial
+--@client
+
+-- ============================ НАСТРОЙКИ ============================
+local BASE_URL = "https://raw.githubusercontent.com/Andrii209/1/main/"
+
+-- Модель и текстура этой части тела (полные URL).
+local MODELS = {
+    { obj = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/MT/limbs/mttaz.obj", texture = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/MT/c3020_01_a.png" },
+}
+
+local SCALE  = 0.5
+local OFFSET = Vector(0, 0, 20)
+local ANGLE  = Angle(0, 0, 0)
+
+local MAX_RETRIES     = 3     -- попыток скачать файл/текстуру
+local RETRY_DELAY     = 1     -- базовая задержка между попытками, сек
+local QUOTA_FRACTION  = 0.5   -- грузить меш только при загрузке CPU ниже этой доли
+local AUTO_FIX_WINDING = true -- чинить вывернутые наизнанку OBJ
+local DEBUG           = false -- true: отладочные сообщения в консоль (не в чат)
+-- ===================================================================
+
+local httpQueue        = {}
+local httpActive       = 0
+local httpPumping      = false
+local httpTimerPending = false
+
+local materials = {}
+local holograms = {}
+local modelsLeft = #MODELS
+local buildCounter = 0
+local destroyed = false
+
+-- В Starfall обычный print выводит текст в чат, поэтому пишем только
+-- в консоль и только когда включён DEBUG.
+local function log(msg)
+    if DEBUG then
+        printConsole("[GitHub Model Loader] " .. tostring(msg))
+    end
+end
+
+local function logError(msg)
+    printConsole("[GitHub Model Loader] " .. tostring(msg))
+end
+
+local function resolveUrl(path)
+    if string.match(path, "^https?://") then
+        return path
+    end
+    return BASE_URL .. path
+end
+
+hook.add("deinitialize", "github_model_loader_cleanup", function()
+    destroyed = true
+end)
+
+-- ------------------------- HTTP-очередь -------------------------
+-- У Starfall лимит 3 одновременных http.get на игрока (на все его чипы).
+-- Поэтому не долбим http.get сразу, а ставим запросы в очередь и
+-- проверяем http.canRequest(). При ошибках/429/5xx пробуем ещё раз.
+
+local pumpHttp
+
+local function schedulePump(delay)
+    if httpTimerPending then return end
+    httpTimerPending = true
+    timer.simple(delay, function()
+        httpTimerPending = false
+        pumpHttp()
+    end)
+end
+
+local function canRequest()
+    local ok, result = pcall(http.canRequest)
+    return ok and result
+end
+
+local function jobFailed(job, err, retryable)
+    local ok, callbackErr = pcall(job.onFailure, err, retryable)
+    if not ok then
+        logError("Ошибка обработки сбоя загрузки: " .. tostring(callbackErr))
+    end
+end
+
+pumpHttp = function()
+    if destroyed or httpPumping then return end
+    httpPumping = true
+
+    local maxRequests = http.getMaximumRequests()
+    if maxRequests <= 0 then
+        httpPumping = false
+        logError("HTTP-запросы запрещены настройками сервера")
+        return
+    end
+
+    while #httpQueue > 0 and httpActive < maxRequests do
+        if not canRequest() then
+            schedulePump(0.5)
+            break
+        end
+
+        local job = table.remove(httpQueue, 1)
+        httpActive = httpActive + 1
+
+        local ok, err = pcall(function()
+            http.get(job.url, function(body, length, headers, code)
+                httpActive = math.max(0, httpActive - 1)
+
+                if code and code >= 200 and code < 300 then
+                    local callbackOk, callbackErr = pcall(job.onSuccess, body)
+                    if not callbackOk then
+                        jobFailed(job, "ошибка обработки ответа: " .. tostring(callbackErr), false)
+                    end
+                else
+                    -- 403/404 повторять бессмысленно, остальное можно
+                    local retryable = code ~= 403 and code ~= 404
+                    jobFailed(job, "HTTP " .. tostring(code), retryable)
+                end
+
+                pumpHttp()
+            end, function(reason)
+                httpActive = math.max(0, httpActive - 1)
+                jobFailed(job, tostring(reason), true)
+                pumpHttp()
+            end)
+        end)
+
+        if not ok then
+            httpActive = math.max(0, httpActive - 1)
+            jobFailed(job, tostring(err), true)
+        end
+    end
+
+    httpPumping = false
+
+    if #httpQueue > 0 and httpActive < maxRequests and not canRequest() then
+        schedulePump(0.5)
+    end
+end
+
+local function enqueueDownload(url, onSuccess, onError, attempt)
+    attempt = attempt or 1
+
+    table.insert(httpQueue, {
+        url = url,
+        onSuccess = function(body)
+            if destroyed then return end
+            onSuccess(body)
+        end,
+        onFailure = function(err, retryable)
+            if destroyed then return end
+
+            if retryable and attempt < MAX_RETRIES then
+                timer.simple(RETRY_DELAY * attempt, function()
+                    enqueueDownload(url, onSuccess, onError, attempt + 1)
+                end)
+            else
+                onError(err)
+            end
+        end
+    })
+
+    pumpHttp()
+end
+
+-- ---------------------------- Текстуры ----------------------------
+
+local function loadTexture(mat, url, attempt)
+    if destroyed then return end
+
+    local ok, err = pcall(function()
+        mat:setTextureURL("$basetexture", url, function(_, _, w, h, layout)
+            if destroyed then return end
+
+            if not w then
+                if attempt < MAX_RETRIES then
+                    timer.simple(RETRY_DELAY * attempt, function()
+                        loadTexture(mat, url, attempt + 1)
+                    end)
+                else
+                    logError("Не удалось загрузить текстуру: " .. url)
+                end
+                return
+            end
+
+            layout(0, 0, 1024, 1024)
+        end)
+    end)
+
+    if not ok then
+        if destroyed then return end
+
+        if attempt < MAX_RETRIES then
+            timer.simple(RETRY_DELAY * attempt, function()
+                loadTexture(mat, url, attempt + 1)
+            end)
+        else
+            logError("Ошибка текстуры " .. url .. ": " .. tostring(err))
+        end
+    end
+end
+
+local function getMaterial(textureFile)
+    if materials[textureFile] then
+        return materials[textureFile]
+    end
+
+    local ok, mat = pcall(material.create, "VertexLitGeneric")
+    if not ok then
+        logError("Не удалось создать материал: " .. tostring(mat))
+        return nil
+    end
+
+    materials[textureFile] = mat
+    loadTexture(mat, resolveUrl(textureFile), 1)
+    return mat
+end
+
+-- ------------------------ Починка winding ------------------------
+-- Starfall при разборе OBJ переворачивает порядок вершин треугольника.
+-- Если исходник экспортирован с обратным winding (как файлы из этого
+-- репозитория), модель после загрузки выглядит вывернутой наизнанку.
+-- Проверяем направление нормалей и при необходимости переворачиваем
+-- треугольники обратно.
+
+local function fixWinding(vertices)
+    local score = 0
+    local count = 0
+
+    for i = 1, #vertices - 2, 3 do
+        local a, b, c = vertices[i], vertices[i + 1], vertices[i + 2]
+        local geometric = (b.pos - a.pos):cross(c.pos - a.pos)
+        local normal = a.normal + b.normal + c.normal
+
+        score = score + geometric:dot(normal)
+        count = count + 1
+
+        if count % 200 == 0 then
+            coroutine.yield()
+        end
+    end
+
+    if not (score > 0) then
+        return false
+    end
+
+    count = 0
+    for i = 1, #vertices - 2, 3 do
+        vertices[i], vertices[i + 2] = vertices[i + 2], vertices[i]
+        count = count + 1
+
+        if count % 200 == 0 then
+            coroutine.yield()
+        end
+    end
+
+    -- Тангаенты после смены winding формально надо пересчитать, но для
+    -- VertexLitGeneric с одним $basetexture они не используются, а
+    -- mesh.generateTangents на большой модели может съесть много CPU.
+    return true
+end
+
+-- ---------------------- Сборка меша в потоке ----------------------
+
+-- Один Mesh в Source не может содержать больше 65535 вершин, поэтому
+-- большие объекты режем на куски.
+local MAX_MESH_VERTICES = 65535 - 65535 % 3
+
+local function createMeshesFromVertices(vertices)
+    local result = {}
+    local index = 1
+    local total = #vertices
+
+    while index <= total do
+        local count = math.min(MAX_MESH_VERTICES, total - index + 1)
+        count = count - count % 3
+
+        local chunk = {}
+        for i = 1, count do
+            chunk[i] = vertices[index + i - 1]
+            if i % 1000 == 0 then
+                coroutine.yield()
+            end
+        end
+
+        result[#result + 1] = mesh.createFromTable(chunk, true)
+        index = index + count
+    end
+
+    return result
+end
+
+local function buildMeshes(objdata, onSuccess, onError)
+    buildCounter = buildCounter + 1
+    local hookName = "github_model_loader_build_" .. buildCounter
+    local built = {}
+
+    -- У OBJ без object/group name парсер Starfall падает, добавим его сами.
+    if not string.find(objdata, "\n[og]%s") and not string.match(objdata, "^[og]%s") then
+        objdata = "o model\n" .. objdata
+    end
+
+    local thread = coroutine.create(function()
+        local meshes = mesh.parseObj(objdata, true, true)
+
+        for name, vertices in pairs(meshes) do
+            if #vertices < 3 or #vertices % 3 ~= 0 then
+                error("объект '" .. tostring(name) .. "' содержит битые треугольники")
+            end
+
+            if AUTO_FIX_WINDING then
+                fixWinding(vertices)
+            end
+
+            local chunkMeshes = createMeshesFromVertices(vertices)
+            for i = 1, #chunkMeshes do
+                built[#built + 1] = chunkMeshes[i]
+            end
+        end
+
+        if #built == 0 then
+            error("в OBJ не найдено ни одного объекта")
+        end
+
+        return true
+    end)
+
+    hook.add("think", hookName, function()
+        if destroyed then
+            hook.remove("think", hookName)
+            return
+        end
+
+        if coroutine.status(thread) == "dead" then
+            hook.remove("think", hookName)
+            return
+        end
+
+        -- Не начинаем/продолжаем разбор, если CPU и так загружен.
+        local maxQuota = quotaMax()
+        if maxQuota > 0 and maxQuota ~= math.huge then
+            if math.max(quotaAverage(), quotaUsed()) >= maxQuota * QUOTA_FRACTION then
+                return
+            end
+        end
+
+        local resumeResult = { pcall(coroutine.resume, thread) }
+        local resumeOk = table.remove(resumeResult, 1)
+
+        -- В Starfall coroutine.resume не защищённый и кидает ошибку через
+        -- pcall. Но на всякий случай обрабатываем и стандартный возврат
+        -- false, err (вдруг поведение изменится).
+        local resumeErr
+        local resumeFailed = false
+        if not resumeOk then
+            resumeFailed = true
+            resumeErr = resumeResult[1]
+        elseif resumeResult[1] == false then
+            resumeFailed = true
+            resumeErr = resumeResult[2]
+        end
+
+        if resumeFailed then
+            hook.remove("think", hookName)
+
+            for _, m in ipairs(built) do
+                pcall(function() m:destroy() end)
+            end
+
+            onError(resumeErr)
+            return
+        end
+
+        if coroutine.status(thread) == "dead" then
+            hook.remove("think", hookName)
+            onSuccess(built)
+        end
+    end)
+end
+
+-- ------------------------- Спавн моделей -------------------------
+
+local function spawnMeshes(built, mat)
+    local spawned = 0
+
+    for _, m in ipairs(built) do
+        if destroyed then return spawned end
+
+        if not hologram.canSpawn() then
+            logError("Достигнут лимит голограмм, часть модели не заспавнена")
+            break
+        end
+
+        local ok, holo = pcall(hologram.create,
+            chip():localToWorld(OFFSET),
+            chip():localToWorldAngles(ANGLE),
+            "models/Combine_Helicopter/helicopter_bomb01.mdl",
+            Vector(SCALE)
+        )
+
+        if ok and holo then
+            local setupOk, setupErr = pcall(function()
+                holo:setParent(chip())
+                holo:setMesh(m)
+                if mat then
+                    holo:setMeshMaterial(mat)
+                end
+            end)
+
+            if setupOk then
+                holograms[#holograms + 1] = holo
+                spawned = spawned + 1
+            else
+                logError("Ошибка настройки голограммы: " .. tostring(setupErr))
+                pcall(function() holo:remove() end)
+            end
+        else
+            logError("Не удалось создать голограмму: " .. tostring(holo))
+        end
+    end
+
+    return spawned
+end
+
+local function modelFinished()
+    modelsLeft = modelsLeft - 1
+
+    if modelsLeft <= 0 then
+        log("Готово. Загружено голограмм: " .. #holograms)
+    end
+end
+
+-- ----------------------------- Запуск -----------------------------
+
+for _, cfg in ipairs(MODELS) do
+    local mat = cfg.texture and getMaterial(cfg.texture) or nil
+    local url = resolveUrl(cfg.obj)
+
+    enqueueDownload(url, function(objdata)
+        if not objdata or #objdata == 0 then
+            logError("Пустой ответ для " .. cfg.obj)
+            modelFinished()
+            return
+        end
+
+        buildMeshes(objdata, function(built)
+            local count = spawnMeshes(built, mat)
+            log(cfg.obj .. ": заспавнено мешей: " .. count)
+            modelFinished()
+        end, function(err)
+            logError("Ошибка разбора " .. cfg.obj .. ": " .. tostring(err))
+            modelFinished()
+        end)
+    end, function(err)
+        logError("Ошибка загрузки " .. cfg.obj .. ": " .. tostring(err))
+        modelFinished()
+    end)
+end
