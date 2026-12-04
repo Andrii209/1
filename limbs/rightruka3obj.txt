@@ -5,7 +5,10 @@
 -- ============================ НАСТРОЙКИ ============================
 local BASE_URL = "https://raw.githubusercontent.com/Andrii209/1/main/"
 
--- OBJ и текстура этой конечности (полные URL).
+-- Список моделей: obj-файл и текстура (пути относительно BASE_URL).
+-- Можно дописывать свои объекты, каждый будет отдельной голограммой.
+-- Внимание: файла lefttruka4obj.obj из старой версии в репозитории нет,
+-- поэтому по умолчанию стоит leftruka3obj.obj.
 local MODELS = {
     { obj = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/rightruka3obj.obj", texture = "https://raw.githubusercontent.com/Andrii209/1/refs/heads/main/am0210_01.png" },
 }
@@ -18,6 +21,7 @@ local MAX_RETRIES     = 3     -- попыток скачать файл/текс
 local RETRY_DELAY     = 1     -- базовая задержка между попытками, сек
 local QUOTA_FRACTION  = 0.5   -- грузить меш только при загрузке CPU ниже этой доли
 local AUTO_FIX_WINDING = true -- чинить вывернутые наизнанку OBJ
+local DEBUG           = false -- true: отладочные сообщения в консоль (не в чат)
 -- ===================================================================
 
 local httpQueue        = {}
@@ -31,8 +35,16 @@ local modelsLeft = #MODELS
 local buildCounter = 0
 local destroyed = false
 
+-- В Starfall обычный print выводит текст в чат, поэтому пишем только
+-- в консоль и только когда включён DEBUG.
 local function log(msg)
-    print("[GitHub Model Loader] " .. tostring(msg))
+    if DEBUG then
+        printConsole("[GitHub Model Loader] " .. tostring(msg))
+    end
+end
+
+local function logError(msg)
+    printConsole("[GitHub Model Loader] " .. tostring(msg))
 end
 
 local function resolveUrl(path)
@@ -70,7 +82,7 @@ end
 local function jobFailed(job, err, retryable)
     local ok, callbackErr = pcall(job.onFailure, err, retryable)
     if not ok then
-        log("Ошибка обработки сбоя загрузки: " .. tostring(callbackErr))
+        logError("Ошибка обработки сбоя загрузки: " .. tostring(callbackErr))
     end
 end
 
@@ -81,7 +93,7 @@ pumpHttp = function()
     local maxRequests = http.getMaximumRequests()
     if maxRequests <= 0 then
         httpPumping = false
-        log("HTTP-запросы запрещены настройками сервера")
+        logError("HTTP-запросы запрещены настройками сервера")
         return
     end
 
@@ -170,7 +182,7 @@ local function loadTexture(mat, url, attempt)
                         loadTexture(mat, url, attempt + 1)
                     end)
                 else
-                    log("Не удалось загрузить текстуру: " .. url)
+                    logError("Не удалось загрузить текстуру: " .. url)
                 end
                 return
             end
@@ -187,7 +199,7 @@ local function loadTexture(mat, url, attempt)
                 loadTexture(mat, url, attempt + 1)
             end)
         else
-            log("Ошибка текстуры " .. url .. ": " .. tostring(err))
+            logError("Ошибка текстуры " .. url .. ": " .. tostring(err))
         end
     end
 end
@@ -199,7 +211,7 @@ local function getMaterial(textureFile)
 
     local ok, mat = pcall(material.create, "VertexLitGeneric")
     if not ok then
-        log("Не удалось создать материал: " .. tostring(mat))
+        logError("Не удалось создать материал: " .. tostring(mat))
         return nil
     end
 
@@ -379,7 +391,7 @@ local function spawnMeshes(built, mat)
         if destroyed then return spawned end
 
         if not hologram.canSpawn() then
-            log("Достигнут лимит голограмм, часть модели не заспавнена")
+            logError("Достигнут лимит голограмм, часть модели не заспавнена")
             break
         end
 
@@ -403,11 +415,11 @@ local function spawnMeshes(built, mat)
                 holograms[#holograms + 1] = holo
                 spawned = spawned + 1
             else
-                log("Ошибка настройки голограммы: " .. tostring(setupErr))
+                logError("Ошибка настройки голограммы: " .. tostring(setupErr))
                 pcall(function() holo:remove() end)
             end
         else
-            log("Не удалось создать голограмму: " .. tostring(holo))
+            logError("Не удалось создать голограмму: " .. tostring(holo))
         end
     end
 
@@ -430,7 +442,7 @@ for _, cfg in ipairs(MODELS) do
 
     enqueueDownload(url, function(objdata)
         if not objdata or #objdata == 0 then
-            log("Пустой ответ для " .. cfg.obj)
+            logError("Пустой ответ для " .. cfg.obj)
             modelFinished()
             return
         end
@@ -440,11 +452,11 @@ for _, cfg in ipairs(MODELS) do
             log(cfg.obj .. ": заспавнено мешей: " .. count)
             modelFinished()
         end, function(err)
-            log("Ошибка разбора " .. cfg.obj .. ": " .. tostring(err))
+            logError("Ошибка разбора " .. cfg.obj .. ": " .. tostring(err))
             modelFinished()
         end)
     end, function(err)
-        log("Ошибка загрузки " .. cfg.obj .. ": " .. tostring(err))
+        logError("Ошибка загрузки " .. cfg.obj .. ": " .. tostring(err))
         modelFinished()
     end)
 end
